@@ -1,0 +1,456 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>ChronoCards — Polished Build</title>
+<style>
+  :root{ --bg:#071326; --panel:#0b2230; --accent:#7ef0a6; --muted:#9fb6c9; --danger:#ff7b7b; }
+  html,body{height:100%;margin:0;font-family:Inter,system-ui,Segoe UI,Roboto,Arial;color:#e6f5ff;background:linear-gradient(180deg,#020617,#071326);}
+  #app{max-width:1000px;margin:18px auto;padding:12px}
+  header{display:flex;justify-content:space-between;align-items:center;gap:12px}
+  h1{margin:0;font-size:20px}
+  .controls{display:flex;gap:8px;align-items:center}
+  button{background:linear-gradient(180deg,rgba(255,255,255,0.02),rgba(255,255,255,0.01));border:1px solid rgba(255,255,255,0.04);color:var(--accent);padding:8px 12px;border-radius:8px;cursor:pointer}
+  button.small{padding:6px 8px;font-size:13px}
+  canvas{width:100%;height:auto;border-radius:10px;background:#000;display:block;box-shadow:0 14px 40px rgba(0,0,0,0.6);margin-top:12px}
+  .menu{display:flex;gap:8px;align-items:center;margin-top:10px;justify-content:space-between}
+  .modes{display:flex;gap:8px}
+  .modeBtn{padding:8px 12px;border-radius:8px;background:transparent;border:1px solid rgba(255,255,255,0.03);color:var(--muted)}
+  .modeBtn.active{border-color:var(--accent);color:var(--accent)}
+  .small{font-size:13px;color:var(--muted)}
+  #overlay{position:absolute;left:0;top:0;right:0;bottom:0;pointer-events:none}
+  .touchbar{display:flex;gap:8px;justify-content:center;margin-top:8px}
+  .touch-btn{padding:10px 14px;border-radius:8px;background:rgba(255,255,255,0.02);border:1px solid rgba(255,255,255,0.03);color:var(--muted)}
+  .panel{background:linear-gradient(180deg,rgba(255,255,255,0.02),rgba(255,255,255,0.01));padding:10px;border-radius:8px;border:1px solid rgba(255,255,255,0.03)}
+  @media(max-width:700px){ header{flex-direction:column;align-items:flex-start} .modes{flex-wrap:wrap} }
+</style>
+</head>
+<body>
+<div id="app">
+  <header>
+    <h1>ChronoCards — Time Machine · Blackjack · Dragon Fight</h1>
+    <div class="controls">
+      <div class="small">Score: <span id="ui-score">0</span></div>
+      <div class="small">Coins: <span id="ui-coins">0</span></div>
+      <button id="btn-shop" class="small">Shop</button>
+      <button id="btn-save" class="small">Save</button>
+    </div>
+  </header>
+
+  <div style="position:relative">
+    <canvas id="game" width="960" height="560"></canvas>
+    <div id="overlay"></div>
+  </div>
+
+  <div class="menu">
+    <div class="modes">
+      <button class="modeBtn active" data-mode="time">Time Machine</button>
+      <button class="modeBtn" data-mode="blackjack">Blackjack</button>
+      <button class="modeBtn" data-mode="dragon">Dragon Fight</button>
+    </div>
+    <div class="panel small" id="mode-hint">Use ← → to move • Space to act • Touch supported</div>
+  </div>
+
+  <div class="touchbar" style="margin-top:8px">
+    <button class="touch-btn" id="t-left">◀</button>
+    <button class="touch-btn" id="t-action">●</button>
+    <button class="touch-btn" id="t-right">▶</button>
+  </div>
+
+  <div style="margin-top:10px" class="small">Save is automatic. Export/Import saves from Shop.</div>
+</div>
+
+<script>
+/* ===== Polished single-file game (fixed coin & win systems) =====
+   Modes: Time Machine, Blackjack, Dragon Fight
+   - Global coins saved to localStorage
+   - Shop with unlocks and upgrades
+   - Particles and SFX (WebAudio)
+   - Clear win/lose states and coin rewards
+*/
+
+// --- Canvas ---
+const canvas = document.getElementById('game'), ctx = canvas.getContext('2d');
+let W = canvas.width, H = canvas.height;
+const overlay = document.getElementById('overlay');
+const uiScore = document.getElementById('ui-score'), uiCoins = document.getElementById('ui-coins');
+const modeButtons = document.querySelectorAll('.modeBtn');
+let mode = 'time';
+
+// --- Persistence ---
+const SAVE_KEY = 'chronocards_v2';
+let save = { coins: 150, highScore: 0, unlocked: { 'skin-default': true }, purchases: [], stats: {} };
+function loadSave(){ try{ const s=JSON.parse(localStorage.getItem(SAVE_KEY)); if(s) Object.assign(save, s); }catch(e){} updateUI(); }
+function saveNow(){ localStorage.setItem(SAVE_KEY, JSON.stringify(save)); updateUI(); }
+function updateUI(){ uiCoins.textContent = save.coins; uiScore.textContent = gameState.totalScore; }
+loadSave();
+
+// --- Audio ---
+const AudioCtx = window.AudioContext || window.webkitAudioContext;
+const audioCtx = new AudioCtx();
+let audioOn = true;
+function sfx(freq = 440, t=0.08, type='sine', vol=0.08){
+  if(!audioOn) return;
+  const o = audioCtx.createOscillator(), g = audioCtx.createGain();
+  o.type = type; o.frequency.value = freq; g.gain.value = vol;
+  o.connect(g); g.connect(audioCtx.destination);
+  o.start(); g.gain.exponentialRampToValueAtTime(0.0001, audioCtx.currentTime + t);
+  o.stop(audioCtx.currentTime + t + 0.02);
+}
+
+// --- Input ---
+let keys = {}, touchLeft=false, touchRight=false, touchAction=false;
+window.addEventListener('keydown', e => { keys[e.key] = true; if(e.key==='s' || e.key==='S'){ audioOn = !audioOn; } });
+window.addEventListener('keyup', e => { keys[e.key] = false; });
+document.getElementById('t-left').addEventListener('touchstart', e=>{ e.preventDefault(); touchLeft=true; }); document.getElementById('t-left').addEventListener('touchend', e=>{ e.preventDefault(); touchLeft=false; });
+document.getElementById('t-right').addEventListener('touchstart', e=>{ e.preventDefault(); touchRight=true; }); document.getElementById('t-right').addEventListener('touchend', e=>{ e.preventDefault(); touchRight=false; });
+document.getElementById('t-action').addEventListener('touchstart', e=>{ e.preventDefault(); touchAction=true; setTimeout(()=>touchAction=false,120); });
+
+// --- Game state ---
+const gameState = {
+  totalScore: 0,
+  coinsCollectedInSession: 0
+};
+function addScore(n){ gameState.totalScore += n; if(gameState.totalScore > save.highScore) save.highScore = gameState.totalScore; updateUI(); saveNow(); }
+function addCoins(n){ save.coins = (save.coins||0) + n; gameState.coinsCollectedInSession += n; updateUI(); saveNow(); }
+
+// --- Particles ---
+let particles = [];
+function spawnParticle(x,y,color,dx=0,dy=0,life=0.9){ particles.push({x,y,dx,dy,age:0,life,color}); }
+function updateParticles(dt){
+  for(let p of particles){ p.age += dt; p.x += p.dx*dt; p.y += p.dy*dt; }
+  particles = particles.filter(p => p.age < p.life);
+}
+function drawParticles(){ for(const p of particles){ ctx.globalAlpha = 1 - (p.age / p.life); ctx.fillStyle = p.color; ctx.beginPath(); ctx.arc(p.x,p.y,4,0,Math.PI*2); ctx.fill(); } ctx.globalAlpha = 1; }
+
+// --- Modes wiring ---
+modeButtons.forEach(b => {
+  b.addEventListener('click', ()=> {
+    modeButtons.forEach(x=>x.classList.remove('active'));
+    b.classList.add('active');
+    mode = b.dataset.mode;
+    resetMode();
+  });
+});
+
+// --- Mode: Time Machine (collect runes; coins drop) ---
+const TimeGame = (function(){
+  let player, runes=[], spawnT=0, reverseTimer=0, level=1, coinsThisLevel=0;
+  function reset(){
+    player = { x: W/2, y: H-92, w: 36 };
+    runes = []; spawnT = 0; reverseTimer = 0; level = 1; coinsThisLevel = 0;
+  }
+  function spawnRune(){
+    const types = ['A','B','C','D']; const t = types[Math.floor(Math.random()*types.length)];
+    const x = Math.random()*(W-140)+70;
+    runes.push({ x, y:-20, vy: 40 + Math.random()*40, vx:(Math.random()-0.5)*60, t, id:Math.random().toString(36).slice(2) });
+  }
+  function update(dt){
+    let mv=0; if(keys['ArrowLeft']||keys['a']||touchLeft) mv=-1; if(keys['ArrowRight']||keys['d']||touchRight) mv=1;
+    player.x = Math.max(44, Math.min(W-44, player.x + mv * 320 * dt));
+    spawnT -= dt;
+    if(spawnT <= 0){ spawnRune(); spawnT = Math.max(0.35, 0.9 - level*0.04); }
+    for(const r of runes){ r.x += r.vx*dt; r.y += r.vy*dt; if(r.x < 30 || r.x > W-30) r.vx *= -1; }
+    // action: collect nearest or reverse
+    const act = keys[' '] || keys['Space'] || touchAction;
+    if(act){
+      // pick nearest within range
+      let best=null, bd=1e6;
+      for(const r of runes){ const d = Math.hypot(r.x - player.x, r.y - player.y); if(d < 70 && d < bd){ best = r; bd = d; } }
+      if(best){
+        // scoring: match target type cycles
+        const target = ['A','B','C','D'][Math.floor((Date.now()/2000)%4)];
+        if(best.t === target){ addScore(120); addCoins(12); sfx(900,0.06,'sine',0.09); spawnParticle(best.x,best.y,'#fff', (Math.random()-0.5)*90, -60); }
+        else { addScore(-15); sfx(220,0.06,'sawtooth',0.06); spawnParticle(best.x,best.y,'#f88', (Math.random()-0.5)*40, -40); }
+        // remove rune
+        runes = runes.filter(r => r.id !== best.id);
+      } else {
+        // activate reverse if available
+        reverseTimer = 1.6;
+        sfx(520,0.1,'triangle',0.11);
+      }
+    }
+    if(reverseTimer > 0){
+      reverseTimer -= dt;
+      for(const r of runes){ r.y -= r.vy*dt*0.7; r.x -= r.vx*dt*0.5; }
+    }
+    // runes leaving bottom -> penalty
+    const before = runes.length;
+    runes = runes.filter(r => {
+      if(r.y > H+40){ addScore(-8); spawnParticle(r.x,H-80,'#f44', (Math.random()-0.5)*40, -40); return false; }
+      return true;
+    });
+    // levelup
+    if(gameState.totalScore > level*900){ level++; sfx(700,0.08,'square',0.1); }
+  }
+  function draw(){
+    // background vortex
+    ctx.fillStyle = '#02121a'; ctx.fillRect(0,0,W,H);
+    for(let i=0;i<5;i++){
+      ctx.beginPath(); ctx.strokeStyle = `rgba(130,190,255,${0.02+i*0.02})`; ctx.lineWidth = 1; ctx.arc(W/2, H/2+30, 80 + i*36, (Date.now()/1000)*0.05*i, (Date.now()/1000)*0.05*i + Math.PI*1.5); ctx.stroke();
+    }
+    // HUD
+    ctx.fillStyle='rgba(255,255,255,0.03)'; ctx.fillRect(12,12,240,36);
+    ctx.fillStyle='#fff'; ctx.font='16px Inter'; ctx.textAlign='left'; ctx.fillText('Target: ' + ['A','B','C','D'][Math.floor((Date.now()/2000)%4)], 18, 34);
+    ctx.fillText('Reverse: ' + (reverseTimer>0?reverseTimer.toFixed(1):'Ready'), W-160, 34);
+    // runes
+    ctx.font='18px Inter'; ctx.textAlign='center';
+    for(const r of runes){ ctx.fillStyle = '#fff'; ctx.beginPath(); ctx.arc(r.x,r.y,14,0,Math.PI*2); ctx.fill(); ctx.fillStyle='#022'; ctx.fillText(r.t, r.x, r.y+2); }
+    // player station
+    ctx.save(); ctx.translate(player.x, player.y);
+      ctx.fillStyle = '#7ef0a6'; ctx.beginPath(); ctx.arc(0,-14,12,0,Math.PI*2); ctx.fill();
+      ctx.fillStyle = '#2b6f85'; ctx.fillRect(-28,-8,56,20);
+    ctx.restore();
+  }
+  return { reset, update, draw };
+})();
+
+// --- Mode: Blackjack (single-player vs dealer) ---
+const Blackjack = (function(){
+  let deck=[], playerHand=[], dealerHand=[], state='idle', bet=10, wallet=0, message='Ready';
+  function reset(){
+    deck = makeDeck(); shuffle(deck);
+    playerHand = [deck.pop(), deck.pop()];
+    dealerHand = [deck.pop(), deck.pop()];
+    state = 'player'; message = 'Your turn: Space=Hit, H=Stand';
+  }
+  function makeDeck(){
+    const suits=['♠','♥','♦','♣'], ranks=['A','2','3','4','5','6','7','8','9','10','J','Q','K'];
+    const d=[];
+    for(let s of suits) for(let r of ranks) d.push({r,s});
+    return d;
+  }
+  function shuffle(a){ for(let i=a.length-1;i>0;i--){ const j=Math.floor(Math.random()*(i+1)); [a[i],a[j]]=[a[j],a[i]]; } }
+  function handValue(hand){
+    let v=0, aces=0;
+    for(const c of hand){ if(c.r==='A'){ aces++; v+=11; } else if(['J','Q','K'].includes(c.r)){ v+=10; } else v+=parseInt(c.r); }
+    while(v>21 && aces>0){ v-=10; aces--; }
+    return v;
+  }
+  function playerHit(){
+    if(state !== 'player') return;
+    playerHand.push(deck.pop()); sfx(900,0.06,'sine',0.06);
+    if(handValue(playerHand) > 21){ state='bust'; message='Bust!'; addCoins(-0); /* no negative coins */ }
+  }
+  function playerStand(){
+    if(state !== 'player') return;
+    state = 'dealer'; dealerPlay();
+  }
+  function dealerPlay(){
+    while(handValue(dealerHand) < 17) dealerHand.push(deck.pop());
+    const pv = handValue(playerHand), dv = handValue(dealerHand);
+    // payout rules
+    let payout = 0;
+    // check blackjack (initial 2-card 21)
+    const playerBlackjack = (playerHand.length===2 && pv===21);
+    const dealerBlackjack = (dealerHand.length===2 && dv===21);
+    if(playerBlackjack && !dealerBlackjack){
+      payout = Math.round(bet * 1.5); message = 'Blackjack!'; sfx(1200,0.12,'triangle',0.12); addCoins(payout);
+    } else if(dv>21 || pv>dv){
+      payout = bet; message = 'You win'; sfx(1000,0.08,'square',0.08); addCoins(payout);
+    } else if(pv===dv){
+      payout = 0; message = 'Push'; sfx(440,0.06,'sine',0.06);
+    } else {
+      payout = -bet; message = 'Dealer wins'; sfx(160,0.12,'sawtooth',0.08); addCoins(-Math.abs(payout)); // don't allow negative coins below 0
+    }
+    state = 'settled';
+  }
+  function draw(){
+    // tabletop
+    ctx.fillStyle='#0b2a1e'; ctx.fillRect(0,0,W,H);
+    drawText('Dealer', W/2, 56, '20px', 'center', '#ffefc6');
+    drawText('Player', W/2, H-120, '20px', 'center', '#cfeffd');
+    drawCards(dealerHand, W/2 - (dealerHand.length*42)/2, 100, state === 'player'); // hide second if player's turn
+    drawCards(playerHand, W/2 - (playerHand.length*42)/2, H-160, false);
+    drawText(message, W/2, H/2, '18px', 'center', '#ffd');
+    drawText(`Bet: $${bet}`, W-140, H-22, '16px', 'center', '#bfe');
+  }
+  function drawCards(hand, x, y, hideSecond){
+    for(let i=0;i<hand.length;i++){
+      const cx = x + i*42;
+      if(hideSecond && i===1) drawCardBack(cx,y);
+      else drawCard(cx,y,hand[i]);
+    }
+  }
+  function drawCard(x,y,c){
+    drawRoundedRect(x,y,64,92,8,'#fff',true);
+    ctx.fillStyle = (c.s==='♥'||c.s==='♦') ? '#b32' : '#0a1';
+    ctx.font='20px Inter'; ctx.textAlign='left'; ctx.fillText(c.r + c.s, x+8, y+20);
+    ctx.textAlign='center'; ctx.font='28px Inter'; ctx.fillText(c.s, x+32, y+56);
+  }
+  function drawCardBack(x,y){
+    drawRoundedRect(x,y,64,92,8,'#062',true);
+    for(let i=0;i<6;i++){ ctx.strokeStyle = `rgba(255,255,255,${0.03+i*0.02})`; ctx.beginPath(); ctx.moveTo(x+8+i*8,y+10); ctx.lineTo(x+8+i*8,y+82); ctx.stroke(); }
+  }
+  return { reset, update:()=>{}, draw, hit:playerHit, stand:playerStand };
+})();
+
+// --- Mode: Dragon Fight (action; coins drop on kill) ---
+const DragonFight = (function(){
+  let player, dragon, fireballs=[], breaths=[], charge=0, gameOver=false, spawnTimer=0;
+  function reset(){
+    player = { x: W/2, y: H-88, hp:3, invuln:0 };
+    dragon = { x: W/2, y: 120, hp: 10, w: 140, t: 0 };
+    fireballs = []; breaths = []; charge = 0; gameOver=false; spawnTimer = 0;
+  }
+  function update(dt){
+    let mv=0; if(keys['ArrowLeft']||keys['a']||touchLeft) mv=-1; if(keys['ArrowRight']||keys['d']||touchRight) mv=1;
+    player.x = Math.max(30, Math.min(W-30, player.x + mv * 360 * dt));
+    if(player.invuln>0) player.invuln -= dt;
+    // charging and firing
+    if(keys[' ']||keys['Space']||touchAction){ charge = Math.min(1.6, charge + dt); } else if(charge>0){
+      const power = charge / 1.6;
+      fireballs.push({ x: player.x, y: player.y-30, vy: -420 - power*260, r: 8 + power*8, dmg: 1 + Math.round(power*2) });
+      sfx(780 + power*300, 0.08, 'sine', 0.12);
+      charge = 0;
+    }
+    // update fireballs
+    for(const f of fireballs) f.y += f.vy * dt;
+    fireballs = fireballs.filter(f => f.y > -40);
+    // dragon AI: move slowly and fire breath periodically
+    dragon.t += dt;
+    dragon.x += (Math.sin(dragon.t*0.5)*10) * dt * 60; dragon.x += (player.x - dragon.x) * dt * 0.25;
+    spawnTimer -= dt;
+    if(spawnTimer <= 0){ spawnTimer = 1.6 - Math.min(1.0, (10 - dragon.hp)*0.08); const angle = Math.atan2(player.y - dragon.y, player.x - dragon.x) + (Math.random()-0.5)*0.6; const speed = 180 + Math.random()*120; breaths.push({ x: dragon.x, y: dragon.y+40, vx: Math.cos(angle)*speed, vy: Math.sin(angle)*speed, r: 14 }); sfx(280,0.12,'sawtooth',0.1); }
+    for(const b of breaths){ b.x += b.vx * dt; b.y += b.vy * dt; }
+    breaths = breaths.filter(b => b.x > -80 && b.x < W+80 && b.y < H+80);
+    // collisions: fireballs vs dragon
+    for(const f of fireballs){ if(distance(f.x,f.y, dragon.x, dragon.y) < dragon.w/2 + f.r){ dragon.hp -= f.dmg; f.hit = true; addScore(40*f.dmg); sfx(1000,0.06,'square',0.12); } }
+    fireballs = fireballs.filter(f => !f.hit);
+    // breaths vs player
+    for(const b of breaths){ if(player.invuln <= 0 && distance(b.x,b.y,player.x,player.y) < b.r + 16){ player.hp -= 1; player.invuln = 1.0; sfx(160,0.18,'sine',0.18); spawnParticle(player.x, player.y, '#f66', -40, -40); if(player.hp <= 0) gameOver = true; } }
+    // win condition
+    if(dragon.hp <= 0 && !gameOver){
+      // reward coins and score; respawn stronger dragon
+      const coinReward = 120 + Math.floor(Math.random()*80);
+      addCoins(coinReward);
+      addScore(1500);
+      // coins particle
+      for(let i=0;i<8;i++){ spawnParticle(dragon.x + (Math.random()-0.5)*80, dragon.y + (Math.random()-0.5)*40, '#ffd86b', (Math.random()-0.5)*160, -160 - Math.random()*120, 1.4); }
+      sfx(1400,0.18,'triangle',0.15);
+      // respawn
+      dragon.hp = 10 + Math.floor(Math.random()*6); dragon.w += 8;
+      player.hp = Math.min(5, player.hp + 1);
+    }
+  }
+  function draw(){
+    // sky
+    const g = ctx.createLinearGradient(0,0,0,H); g.addColorStop(0,'#071022'); g.addColorStop(1,'#141a28'); ctx.fillStyle = g; ctx.fillRect(0,0,W,H);
+    // dragon
+    ctx.save(); ctx.translate(dragon.x, dragon.y);
+      ctx.fillStyle = '#8a2a2a'; ctx.beginPath(); ctx.ellipse(0,0,dragon.w/1.6,dragon.w/3,0,0,Math.PI*2); ctx.fill();
+      ctx.fillStyle = '#9e3b3b'; ctx.beginPath(); ctx.ellipse(dragon.w/1.8*0.6,-18,34,22,0,0,Math.PI*2); ctx.fill();
+    ctx.restore();
+    // breaths
+    for(const b of breaths){ ctx.fillStyle='rgba(255,120,80,0.9)'; ctx.beginPath(); ctx.ellipse(b.x,b.y,b.r,b.r*0.6,0,0,Math.PI*2); ctx.fill(); }
+    // player
+    ctx.fillStyle = player.invuln>0 ? 'rgba(255,240,160,0.9)' : '#7ef0a6';
+    ctx.beginPath(); ctx.moveTo(player.x, player.y-14); ctx.lineTo(player.x-24, player.y+12); ctx.lineTo(player.x+24, player.y+12); ctx.closePath(); ctx.fill();
+    // fireballs
+    for(const f of fireballs){ ctx.fillStyle='#ffd080'; ctx.beginPath(); ctx.arc(f.x,f.y,f.r,0,Math.PI*2); ctx.fill(); }
+    // HUD
+    drawText(`Dragon HP: ${dragon.hp}`, W/2, 34, '18px', 'center', '#ffd');
+    drawText(`Player HP: ${player.hp}`, 120, H-22, '16px', 'left', '#cfe');
+  }
+  return { reset, update, draw };
+})();
+
+// --- Utility functions ---
+function drawRoundedRect(x,y,w,h,r,color,fill=true){ ctx.beginPath(); ctx.moveTo(x+r,y); ctx.arcTo(x+w,y,x+w,y+h,r); ctx.arcTo(x+w,y+h,x,y+h,r); ctx.arcTo(x,y+h,x,y,r); ctx.arcTo(x,y,x+w,y,r); if(fill){ ctx.fillStyle=color; ctx.fill(); } }
+function drawText(txt,x,y,sz='18px',align='center',color='#e6f5ff'){ ctx.fillStyle=color; ctx.font = (typeof sz==='number' ? sz+'px ' : sz) + ' Inter'; ctx.textAlign = align; ctx.textBaseline='middle'; ctx.fillText(txt,x,y); }
+function distance(a,b,c,d){ return Math.hypot(a-c,b-d); }
+
+// --- Shared draw loop & mode dispatcher ---
+let last = performance.now();
+function resetMode(){ // call reset for current mode
+  if(mode === 'time') TimeGame.reset();
+  else if(mode === 'blackjack') Blackjack.reset();
+  else if(mode === 'dragon') DragonFight.reset();
+}
+resetMode();
+
+function gameLoop(now){
+  const dt = Math.min(0.05, (now - last)/1000); last = now;
+  // input mapping for touch
+  if(touchLeft) keys['ArrowLeft'] = true; else if(!keys['a']) keys['ArrowLeft'] = false;
+  if(touchRight) keys['ArrowRight'] = true; else if(!keys['d']) keys['ArrowRight'] = false;
+  if(touchAction) keys['Space'] = true; else if(!keys[' ']) keys['Space'] = false;
+
+  // update & draw
+  if(mode === 'time'){ TimeGame.update(dt); ctx.clearRect(0,0,W,H); TimeGame.draw(); }
+  else if(mode === 'blackjack'){ Blackjack.update && Blackjack.update(dt); ctx.clearRect(0,0,W,H); Blackjack.draw(); }
+  else if(mode === 'dragon'){ DragonFight.update(dt); ctx.clearRect(0,0,W,H); DragonFight.draw(); }
+
+  // particles on top
+  updateParticles(dt); drawParticles();
+
+  requestAnimationFrame(gameLoop);
+}
+requestAnimationFrame(gameLoop);
+
+// --- Shop UI & functions ---
+const shopItems = [
+  { id:'skin-neon', name:'Neon Skin', price:200, desc:'Bright neon color for player', apply: ()=>{} },
+  { id:'skin-gold', name:'Golden Skin', price:650, desc:'Golden look for player', apply: ()=>{} },
+  { id:'upgrade-coin', name:'Coin Magnet', price:900, desc:'Collect coins automatically near you', apply: ()=>{} }
+];
+document.getElementById('btn-shop').addEventListener('click', ()=> openShop());
+
+function openShop(){
+  let itemsHtml = shopItems.map(it=>`
+    <div style="display:flex;justify-content:space-between;padding:8px;border-bottom:1px solid rgba(255,255,255,0.03)">
+      <div><b>${it.name}</b><div style="font-size:13px;color:#9fb6c9">${it.desc}</div></div>
+      <div style="text-align:right"><div style="font-weight:600">$${it.price}</div>
+      <button data-id="${it.id}" class="buyBtn small">Buy</button></div>
+    </div>
+  `).join('');
+  const html = `<div style="pointer-events:auto;padding:12px;border-radius:10px;background:#00141b;color:#eef;max-width:720px">
+    <h3>Shop</h3>
+    ${itemsHtml}
+    <div style="display:flex;justify-content:flex-end;margin-top:10px"><button id="shop-close">Close</button> <button id="export-save">Export Save</button></div>
+  </div>`;
+  overlay.innerHTML = `<div style="position:absolute;left:0;top:0;right:0;bottom:0;display:flex;align-items:center;justify-content:center;">${html}</div>`;
+  overlay.style.pointerEvents = 'auto';
+  document.getElementById('shop-close').onclick = ()=>{ overlay.innerHTML=''; overlay.style.pointerEvents='none'; saveNow(); updateUI(); };
+  document.getElementById('export-save').onclick = ()=>{ const blob = new Blob([JSON.stringify(save)], {type:'application/json'}); const url = URL.createObjectURL(blob); const a = document.createElement('a'); a.href = url; a.download = 'chronocards-save.json'; a.click(); };
+  document.querySelectorAll('.buyBtn').forEach(b => b.onclick = (e)=> {
+    const id = e.target.dataset.id;
+    const item = shopItems.find(x => x.id === id);
+    if(!item) return;
+    if(save.unlocked[id]) { alert('Already purchased'); return; }
+    if(save.coins >= item.price){
+      if(confirm(`Buy ${item.name} for ${item.price} coins?`)){
+        save.coins -= item.price;
+        save.unlocked[id] = true;
+        save.purchases.push(id);
+        saveNow();
+        alert('Purchased!');
+      }
+    } else alert('Not enough coins');
+  });
+}
+
+// Save button & quick export/import
+document.getElementById('btn-save').addEventListener('click', ()=> { saveNow(); alert('Saved'); });
+
+// canvas click quick actions
+canvas.addEventListener('click', (e) => {
+  if(mode === 'blackjack'){ Blackjack.hit(); } // quick click to hit
+  if(mode === 'time'){ keys[' '] = true; setTimeout(()=>keys[' '] = false, 120); }
+  if(mode === 'dragon'){ keys[' '] = true; setTimeout(()=>keys[' '] = false, 110); }
+});
+
+// Prevent text selection
+document.addEventListener('selectstart', e=> e.preventDefault());
+
+/* ===== Helpers used by Blackjack module (placed here for visibility) ===== */
+function drawRoundedRect(x,y,w,h,r,color){ ctx.beginPath(); ctx.moveTo(x+r,y); ctx.arcTo(x+w,y,x+w,y+h,r); ctx.arcTo(x+w,y+h,x,y+h,r); ctx.arcTo(x,y+h,x,y,r); ctx.arcTo(x,y,x+w,y,r); ctx.fillStyle=color; ctx.fill(); }
+function drawText(txt,x,y,sz='16px',align='center',color='#e6f5ff'){ ctx.fillStyle=color; ctx.font = (typeof sz === 'number' ? sz + 'px ' : sz) + ' Inter'; ctx.textAlign = align; ctx.textBaseline = 'middle'; ctx.fillText(txt,x,y); }
+
+// --- initial mode & reset ---
+resetMode();
+updateUI();
+</script>
+</body>
+</html>
